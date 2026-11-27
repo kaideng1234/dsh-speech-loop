@@ -1,0 +1,4 @@
+node_modules/
+*.log
+*.gguf
+.DS_Store
