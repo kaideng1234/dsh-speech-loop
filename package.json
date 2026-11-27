@@ -1,0 +1,49 @@
+{
+  "name": "@kaideng1234/dsh-speech-loop",
+  "version": "0.4.1",
+  "description": "Speech loop for DeepSeek Harness: streaming local speech-to-text, VAD auto-send, barge-in with pre-roll salvage, live text line, 14 Chinese edge-tts voices, and one settings panel for every option",
+  "icon": "icon.svg",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "voice",
+    "speech-to-text",
+    "text-to-speech",
+    "edge-tts",
+    "sensevoice"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "docs",
+    "CHANGELOG.md"
+  ],
+  "dependencies": {
+    "@andresaya/edge-tts": "^1.9.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}
