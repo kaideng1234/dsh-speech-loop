@@ -1,7 +1,7 @@
 {
   "name": "@kaideng1234/dsh-speech-loop",
-  "version": "0.4.1",
-  "description": "Speech loop for DeepSeek Harness: streaming local speech-to-text, VAD auto-send, barge-in with pre-roll salvage, live text line, 14 Chinese edge-tts voices, and one settings panel for every option",
+  "version": "0.8.33",
+  "description": "Speech loop for DeepSeek Harness: streaming local speech-to-text with an independent voice workspace, barge-in, per-channel captions, correction dictionary, 14 Chinese edge-tts voices and one settings panel",
   "icon": "icon.svg",
   "keywords": [
     "dsh-plugin",
