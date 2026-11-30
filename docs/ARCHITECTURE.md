@@ -22,9 +22,9 @@ icon.svg           插件管理页图标
 ```js
 ctx.effect(() => ctx.webServer.register({
   kind: 'prefix',
-  path: '/dsh-speech-loop',
+  path: '/dsh-realtime-voice',
   handler: (req, res) => handle(ctx, req, res),
-}), 'dsh-speech-loop: edge-tts + speech-to-text routes');
+}), 'dsh-realtime-voice: edge-tts + speech-to-text routes');
 ```
 
 - 朗读：`loadEdgeTts()` 先按正常依赖解析，失败再回退 DSH profile 的 `node_modules`（本地 link 开发时才用得到），拿到 `EdgeTTS` 后调 `toStream`/`getVoices`。
@@ -49,7 +49,7 @@ ctx.effect(() => ctx.webServer.register({
 关键流程：
 
 1. `VoiceSession`：`getUserMedia` → 设备评分挑真实麦克风 → `AnalyserNode` 能量 VAD（`startThreshold 0.012` / `endThreshold 0.008`）→ `MediaRecorder`（不指定 mimeType）→ `decodeAudioData` + `OfflineAudioContext` 重采样到 16k → `encodeWav`
-2. `transcribe()`：先 `POST /dsh-speech-loop/transcribe`（`409` 表示模型正在准备），失败才回退 `remote.speech`（需要语音输入插件已挂载）
+2. `transcribe()`：先 `POST /dsh-realtime-voice/transcribe`（`409` 表示模型正在准备），失败才回退 `remote.speech`（需要语音输入插件已挂载）
 3. 发送：`inputActions.captureInsertion()` → `insertText(text, span)`，失败退 `setDraft(text)`，随后 `submit()`
 4. 朗读：`useChat(selectReplyText)` 取当前轮 assistant 文本 → `pushReply` 按句切分 → `speaker.say()` → `POST /speak` → `<audio>` 播放
 5. 打断：录音时检测到音量且正在朗读 → `speaker.cancel()`
@@ -79,11 +79,11 @@ return {
 
 - 条上的灰色小字是 trace：`麦克风：…` / `开始录音 · mime=…` / `停止时 state=… 录音 N 块 / X 字节` / `WAV N 字节 → 识别` / `写入方式 …` / `草稿 N 字 · phase …` / `回复 N 字 · on=true` / `取 N 字 → 朗读 M 字` / `说 N 字 → M 段`
 - 改 `client.js` → Ctrl+R；改 `index.js` → 重启 DSH
-- 排查合成可用 curl 直接打路由：`POST /dsh-speech-loop/speak`，再用 ffprobe 看时长与音量
+- 排查合成可用 curl 直接打路由：`POST /dsh-realtime-voice/speak`，再用 ffprobe 看时长与音量
 
 ## 流式识别（0.2.0）
 
-客户端每 700ms 把新增的 16k PCM16 片段 POST 到 `/dsh-speech-loop/stream`：
+客户端每 700ms 把新增的 16k PCM16 片段 POST 到 `/dsh-realtime-voice/stream`：
 
 ```json
 { "session": "v...", "language": "zh", "final": false, "pcmBase64": "..." }
