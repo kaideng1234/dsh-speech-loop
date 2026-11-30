@@ -16,7 +16,7 @@
  */
 
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -49,6 +49,22 @@ const STREAM_TTL_MS = 90000;
  * 客户端边说边推 16k PCM16 片段，宿主缓存整段后整段重识别，返回增量文本。
  */
 const streams = new Map();
+
+/** 流式（在线）识别：模型目录候选，第一个存在的生效；可用 DSH_SPEECH_LIVE_MODEL 覆盖。 */
+const LIVE_MODEL_DIRS = [
+  process.env.DSH_SPEECH_LIVE_MODEL,
+  'D:/dsh-asr/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05',
+  join(homedir(), '.dsh', 'models', 'speech-loop', 'streaming'),
+].filter(Boolean);
+
+/** 流式识别器闲置多久后释放内存（毫秒）。 */
+const LIVE_IDLE_MS = 5 * 60 * 1000;
+
+/** 在线识别器单例状态。 */
+const live = { recognizer: null, loading: null, dir: null, error: null, usedAt: 0 };
+
+/** 在线会话表：sessionId → { stream, text, updatedAt }。 */
+const liveStreams = new Map();
 
 /** 上游限流（429）后的重试等待：短期连续合成同一账号会被限流。 */
 const RETRY_DELAYS_MS = [1000, 2500];
@@ -184,6 +200,10 @@ function sendJson(res, status, obj) {
  * 上游偶发 429（短时间内连续合成），退避重试几次再失败才报错。
  */
 async function speak(text, voice, rate) {
+  try {
+    const line = new Date().toISOString() + ' ' + String(text || '').slice(0, 24).replace(/\s+/g, ' ') + ' | ' + (voice || '') + ' | ' + (rate == null ? '' : rate) + ' | ' + String(text || '').length + '字\n';
+    appendFileSync('D:/dsh-asr/speak.log', line);
+  } catch (error) { /* ignore */ }
   const EdgeTTS = loadEdgeTts();
   const tts = new EdgeTTS();
   const run = function () {
@@ -228,6 +248,102 @@ function chosenProvider(snapshot) {
   const selection = snapshot && snapshot.selection;
   const wanted = selection && (selection.providerId || selection.id);
   return providers.filter(function (p) { return p.id === wanted; })[0] || providers[0] || null;
+}
+
+/**
+ * 把 16k 单声道 PCM16 裸数据包成 canonical WAV。
+ * speechToText 对 WAV 头要求极严（长度、偏移、偶数字节都要对），这里按规范逐字节写。
+ * @param pcm - PCM16LE 裸数据。
+ * @returns {Buffer} 完整 WAV 文件。
+ */
+function loadSherpa() {
+  function tryRequire(base) {
+    try {
+      return createRequire(base)('sherpa-onnx-node');
+    } catch (error) {
+      return null;
+    }
+  }
+  let mod = tryRequire(import.meta.url);
+  for (let i = 0; !mod && i < PROFILE_MODULES.length; i += 1) {
+    mod = tryRequire(join(PROFILE_MODULES[i], 'noop.js'));
+  }
+  if (!mod) throw new Error('缺少依赖 sherpa-onnx-node：请安装官方语音输入插件或重装本插件');
+  return mod;
+}
+
+/** 选一个落地了的流式模型目录。 */
+function liveModelDir() {
+  return LIVE_MODEL_DIRS.find(function (dir) {
+    return existsSync(join(dir, 'encoder.int8.onnx')) || existsSync(join(dir, 'encoder.onnx'));
+  }) || null;
+}
+
+/** 懒加载在线识别器（首次约 8–12 秒，之后常驻）。 */
+async function ensureLiveRecognizer() {
+  if (live.recognizer) return live.recognizer;
+  if (live.error) throw live.error;
+  if (live.loading) return live.loading;
+  live.loading = (async function () {
+    const dir = liveModelDir();
+    if (!dir) throw new Error('没找到流式识别模型（可设 DSH_SPEECH_LIVE_MODEL）');
+    const sherpa = loadSherpa();
+    const pick = function (name, alt) {
+      return existsSync(join(dir, name)) ? join(dir, name) : join(dir, alt);
+    };
+    const recognizer = new sherpa.OnlineRecognizer({
+      featConfig: { sampleRate: 16000, featureDim: 80 },
+      modelConfig: {
+        transducer: {
+          encoder: pick('encoder.int8.onnx', 'encoder.onnx'),
+          decoder: pick('decoder.onnx', 'decoder.onnx'),
+          joiner: pick('joiner.int8.onnx', 'joiner.onnx'),
+        },
+        tokens: join(dir, 'tokens.txt'),
+        numThreads: 4,
+        provider: 'cpu',
+        debug: 0,
+      },
+      decodingMethod: 'greedy_search',
+      enableEndpoint: true,
+      rule1MinTrailingSilence: 2.4,
+      rule2MinTrailingSilence: 1.2,
+      rule3MinUtteranceLength: 20,
+    });
+    live.recognizer = recognizer;
+    live.dir = dir;
+    live.error = null;
+    live.usedAt = Date.now();
+    return recognizer;
+  })();
+  try {
+    return await live.loading;
+  } catch (error) {
+    live.error = error;
+    throw error;
+  } finally {
+    live.loading = null;
+  }
+}
+
+/** 丢掉闲置太久的流式会话与识别器。 */
+function sweepLiveSessions() {
+  const now = Date.now();
+  liveStreams.forEach(function (entry, id) {
+    if (now - entry.updatedAt > STREAM_TTL_MS) liveStreams.delete(id);
+  });
+  if (live.recognizer && live.usedAt && now - live.usedAt > LIVE_IDLE_MS) {
+    live.recognizer = null;
+    live.dir = null;
+  }
+}
+
+/** PCM16 小端 → Float32（-1..1）。 */
+function pcmToFloat(buffer) {
+  const count = Math.floor(buffer.length / 2);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i += 1) out[i] = buffer.readInt16LE(i * 2) / 32768;
+  return out;
 }
 
 /**
@@ -366,6 +482,84 @@ async function handle(ctx, req, res) {
   }
 
   // 流式识别：客户端边说边推 PCM 片段，宿主缓存后整段重识别并回增量文本
+  // 流式预览：宿主常驻一个在线识别器，边说边出字；定稿仍由 /stream 的 SenseVoice 覆盖
+  if (rest === 'live' && req.method === 'GET') {
+    sweepLiveSessions();
+    return sendJson(res, 200, {
+      ready: Boolean(live.recognizer),
+      loading: Boolean(live.loading),
+      dir: live.dir,
+      error: live.error ? String((live.error && live.error.message) || live.error) : null,
+    });
+  }
+
+  if (rest === 'live' && req.method === 'POST') {
+    sweepLiveSessions();
+    let payload = null;
+    try {
+      payload = JSON.parse((await readBody(req)) || '{}');
+    } catch (error) {
+      return sendJson(res, 400, { error: 'bad-json' });
+    }
+    const sessionId = String((payload && payload.session) || '');
+    if (!sessionId) return sendJson(res, 400, { error: 'no-session' });
+
+    if (!live.recognizer) {
+      if (live.error) {
+        return sendJson(res, 503, { error: 'no-model', detail: String((live.error && live.error.message) || live.error) });
+      }
+      if (!live.loading) {
+        // 首次请求触发热加载（8–12 秒），期间客户端靠 503 loading 退避重试
+        ensureLiveRecognizer().catch(function () {});
+      }
+      return sendJson(res, 503, { error: 'loading' });
+    }
+
+    const recognizer = live.recognizer;
+    let entry = liveStreams.get(sessionId);
+    if (!entry) {
+      entry = { stream: recognizer.createStream(), text: '', updatedAt: Date.now() };
+      liveStreams.set(sessionId, entry);
+    }
+    const encoded = String((payload && payload.pcmBase64) || '');
+    if (encoded) {
+      let buffer = null;
+      try {
+        buffer = Buffer.from(encoded, 'base64');
+      } catch (error) {
+        return sendJson(res, 400, { error: 'bad-base64' });
+      }
+      if (buffer && buffer.length >= 2) {
+        entry.stream.acceptWaveform({ samples: pcmToFloat(buffer), sampleRate: 16000 });
+      }
+    }
+
+    const final = Boolean(payload && payload.final);
+    try {
+      if (final) {
+        // transducer 要后续帧才吐最后几个字：定稿前补 0.8 秒静音
+        entry.stream.acceptWaveform({ samples: new Float32Array(16000 * 0.8), sampleRate: 16000 });
+      }
+      while (recognizer.isReady(entry.stream)) recognizer.decode(entry.stream);
+      if (final) entry.stream.inputFinished();
+      const result = recognizer.getResult(entry.stream);
+      entry.text = (result && result.text ? result.text : '').trim();
+      entry.updatedAt = Date.now();
+      live.usedAt = Date.now();
+    } catch (error) {
+      liveStreams.delete(sessionId);
+      return sendJson(res, 502, { error: 'live-failed', detail: String((error && error.message) || error) });
+    }
+    if (final) liveStreams.delete(sessionId);
+    return sendJson(res, 200, { text: entry.text, final: final });
+  }
+
+  if (rest === 'live' && req.method === 'DELETE') {
+    const sessionId = String(url.searchParams.get('session') || '');
+    if (sessionId) liveStreams.delete(sessionId);
+    return sendJson(res, 200, { ok: true });
+  }
+
   if (rest === 'stream' && req.method === 'POST') {
     const stt = speechService(ctx);
     if (!stt) return sendJson(res, 503, { error: 'no-speech-to-text', detail: '宿主没有 speechToText 服务（语音输入插件未启用）' });
@@ -397,12 +591,28 @@ async function handle(ctx, req, res) {
       if (final) streams.delete(sessionId);
       return sendJson(res, 200, { text: '', final: final, audioSeconds: seconds });
     }
+    // 增量上传：客户端每次只送新采集的片段，这里也只解码「新片段 + 0.5 秒重叠」，
+    // 避免每 700ms 把整句重新识别一遍（O(n²) 解码）。定稿时仍解码整句，保证准确。
+    const OVERLAP_BYTES = 16000;
+    let decodeBuf = entry.pcm;
+    if (!final) {
+      const fresh = chunk && chunk.length ? chunk.length : 0;
+      if (fresh === 0) {
+        return sendJson(res, 200, { text: '', final: false, fragment: true, audioSeconds: seconds });
+      }
+      const need = fresh + OVERLAP_BYTES;
+      decodeBuf = entry.pcm.subarray(Math.max(0, entry.pcm.length - need));
+      if (decodeBuf.length < 9600) {
+        return sendJson(res, 200, { text: '', final: false, fragment: true, audioSeconds: seconds });
+      }
+    }
     try {
-      const transcript = await transcribeAudio(stt, pcmToWav(entry.pcm), entry.language);
+      const transcript = await transcribeAudio(stt, pcmToWav(decodeBuf), entry.language);
       const text = String(transcript.text || '').trim();
       const result = {
         text: text,
         final: final,
+        fragment: !final,
         audioSeconds: transcript.audioSeconds,
         inferenceSeconds: transcript.inferenceSeconds,
       };
